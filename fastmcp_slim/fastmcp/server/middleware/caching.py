@@ -463,7 +463,9 @@ class ResponseCachingMiddleware(Middleware):
         if self._list_tools_settings.get("enabled") is False:
             return await call_next(context)
 
-        cache_key: str = await _get_list_cache_key(context)
+        cache_key = await _get_list_cache_key(context)
+        if cache_key is None:
+            return await call_next(context)
 
         # an empty list is a cached result, not a miss: `get` returns None when the key is
         # absent, so testing truthiness would re-list on every request for any caller whose
@@ -496,7 +498,9 @@ class ResponseCachingMiddleware(Middleware):
         if self._list_resources_settings.get("enabled") is False:
             return await call_next(context)
 
-        cache_key: str = await _get_list_cache_key(context)
+        cache_key = await _get_list_cache_key(context)
+        if cache_key is None:
+            return await call_next(context)
 
         # an empty list is a cached result, not a miss (see on_list_tools)
         cached_value = await self._list_resources_cache.get(key=cache_key)
@@ -529,7 +533,9 @@ class ResponseCachingMiddleware(Middleware):
         if self._list_prompts_settings.get("enabled") is False:
             return await call_next(context)
 
-        cache_key: str = await _get_list_cache_key(context)
+        cache_key = await _get_list_cache_key(context)
+        if cache_key is None:
+            return await call_next(context)
 
         # an empty list is a cached result, not a miss (see on_list_tools)
         cached_value = await self._list_prompts_cache.get(key=cache_key)
@@ -781,11 +787,13 @@ def _get_auth_partition_key() -> str:
     return _hash_cache_key(json.dumps(grant, sort_keys=True, default=str))
 
 
-async def _get_list_cache_key(context: MiddlewareContext[Any]) -> str:
-    """Return the cache key for a list request.
+async def _get_list_cache_key(context: MiddlewareContext[Any]) -> str | None:
+    """Return the cache key for a list request, or None if it can't be cached.
 
     A list also depends on the caller's session visibility rules, both on this
     server and on every server mounted below it, which keeps rules of its own.
+    If any rules can't be read, the list bypasses the cache, so that the normal
+    path decides whether a failing mount is skipped or raises.
     """
     auth_key = _get_auth_partition_key()
     if context.fastmcp_context is None:
@@ -796,8 +804,16 @@ async def _get_list_cache_key(context: MiddlewareContext[Any]) -> str:
     while pending:
         server = pending.pop()
         # Rules are read through the server's own context, as its list methods do.
-        async with Context(fastmcp=server) as server_context:
-            rules.append(await get_visibility_rules(server_context))
+        try:
+            async with Context(fastmcp=server) as server_context:
+                rules.append(await get_visibility_rules(server_context))
+        except Exception:
+            logger.warning(
+                "Not caching this list: could not read session visibility rules of %r",
+                server.name,
+                exc_info=True,
+            )
+            return None
         for provider in server.providers:
             pending.extend(provider._served_servers())
 

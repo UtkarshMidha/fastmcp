@@ -1,6 +1,9 @@
 """Cached lists must follow per-session visibility rules."""
 
+from typing import Any
+
 import pytest
+from key_value.aio.stores.memory import MemoryStore
 
 from fastmcp import Context, FastMCP
 from fastmcp.client.client import Client
@@ -9,6 +12,17 @@ from fastmcp.server.middleware.caching import (
     ResponseCachingMiddleware,
 )
 from tests.server.middleware.test_caching import CountingDownstream
+
+
+class UnavailableStore(MemoryStore):
+    """A session state store whose backend can go down."""
+
+    down = False
+
+    async def get(self, *args: Any, **kwargs: Any) -> dict[str, Any] | None:
+        if self.down:
+            raise ConnectionError("store is down")
+        return await super().get(*args, **kwargs)
 
 
 class TestSessionVisibilityListCaching:
@@ -101,3 +115,23 @@ class TestSessionVisibilityListCaching:
                         await client.call_tool("unlock", {})
                     assert await self._premium(client) == [unlock] * 3
             assert counter.list_calls == len(self.LISTS)
+
+    async def test_failing_mount_does_not_break_or_poison_lists(self):
+        """The parent still lists the rest, and caches nothing built meanwhile."""
+        store = UnavailableStore()
+        child = FastMCP("child", session_state_store=store)
+        self._add_components(child)
+        child.enable(tags={"premium"})
+        parent = FastMCP("parent", middleware=[self._caching()])
+        parent.mount(child)
+
+        @parent.tool
+        def healthy() -> str:
+            return "ok"
+
+        async with Client(parent) as client:
+            store.down = True
+            assert [tool.name for tool in await client.list_tools()] == ["healthy"]
+            assert await self._premium(client) == [False, False, False]
+            store.down = False
+            assert await self._premium(client) == [True, True, True]
